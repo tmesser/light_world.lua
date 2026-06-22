@@ -42,6 +42,7 @@ local function new(options)
   obj.bodies = {}
   obj.visibleLights = {}
   obj.visibleBodies = {}
+  obj.shadowCasters = {}
   obj.post_shader = PostShader()
 
   obj.l, obj.t, obj.s      =  0, 0, 1
@@ -133,8 +134,24 @@ function light_world:drawShadows(l,t,w,h,s)
   love.graphics.setCanvas( self.shadow_buffer )
   love.graphics.clear()
   love.graphics.setCanvas()
+  local casters = self.shadowCasters
   for i = 1, #self.visibleLights do
     local light = self.visibleLights[i]
+
+    -- The bodies that can cast a shadow for this light are the on-screen visible
+    -- bodies (self.visibleBodies, already filtered by isVisible in :update) that
+    -- also fall within the light's range. Gather them once and reuse the list for
+    -- both the stencil and shadow passes below, instead of rescanning every body
+    -- twice. casterCount tracks the live length so the scratch table needs no clear.
+    local casterCount = 0
+    for k = 1, #self.visibleBodies do
+      local body = self.visibleBodies[k]
+      if body:inLightRange(light) then
+        casterCount = casterCount + 1
+        casters[casterCount] = body
+      end
+    end
+
     -- create shadow map for this light
     love.graphics.setCanvas( self.shadowMap )
     love.graphics.clear()
@@ -149,18 +166,14 @@ function light_world:drawShadows(l,t,w,h,s)
       love.graphics.setStencilTest("greater",0)
       love.graphics.stencil(function()
         love.graphics.setShader(self.image_mask)
-        for k = 1, #self.bodies do
-          if self.bodies[k]:inLightRange(light) and self.bodies[k]:isVisible() then
-            self.bodies[k]:drawStencil()
-          end
+        for k = 1, casterCount do
+          casters[k]:drawStencil()
         end
         love.graphics.setShader()
       end)
       love.graphics.setStencilTest("equal", 0)
-      for k = 1, #self.bodies do
-        if self.bodies[k]:inLightRange(light) and self.bodies[k]:isVisible() then
-          self.bodies[k]:drawShadow(light)
-        end
+      for k = 1, casterCount do
+        casters[k]:drawShadow(light)
       end
     end)
 
