@@ -152,6 +152,23 @@ function light_world:drawShadows(l,t,w,h,s)
       end
     end
 
+    -- A light only affects the pixels inside its range arc, whose screen-space
+    -- bounding box is the square centred on the light with half-width light.range*s.
+    -- Restricting every per-pixel step below (the shadowMap clear, the shadow pass
+    -- and the full-screen shadowShader composite) to that box with a scissor leaves
+    -- the output identical while letting software rendering skip the rest of the
+    -- screen for each light. Clamp to the screen so the box stays on-canvas.
+    local cx, cy, r = (light.x + l/s) * s, (light.y + t/s) * s, light.range * s
+    local bx = math.max(0, math.floor(cx - r))
+    local by = math.max(0, math.floor(cy - r))
+    local bw = math.min(self.w, math.ceil(cx + r)) - bx
+    local bh = math.min(self.h, math.ceil(cy + r)) - by
+    local scissored = bw > 0 and bh > 0
+    -- These passes render to canvases, whose framebuffer origin is bottom-left
+    -- while our draw coordinates are top-left; the scissor rectangle is measured
+    -- in framebuffer space, so its y is flipped to line up with the content.
+    if scissored then love.graphics.setScissor(bx, self.h - (by + bh), bw, bh) end
+
     -- create shadow map for this light
     love.graphics.setCanvas( self.shadowMap )
     love.graphics.clear()
@@ -193,6 +210,8 @@ function light_world:drawShadows(l,t,w,h,s)
         )
       end
     })
+
+    if scissored then love.graphics.setScissor() end
   end
 
   -- add in ambient color
