@@ -24,9 +24,34 @@ local function new(x, y, r, g, b, range)
     glowStrength = 0.0,
     visible = true,
     is_on_screen = true,
+    -- A light tagged static (its world position and in-range casters only ever
+    -- TRANSLATE with the camera) has its shadow contribution folded into a shared
+    -- screen-space aggregate that is re-stamped each frame instead of recomputed
+    -- -- see light_world:drawShadows. _cacheValid is cleared whenever something
+    -- that changes the contribution (colour/range/z/direction/angle/glow, or an
+    -- in-range caster) changes, which forces the aggregate to rebuild. Plain x/y
+    -- movement does NOT invalidate it: the contribution is position-invariant,
+    -- only where the aggregate is stamped changes.
+    static = false,
+    _cacheValid = false,
   }
 
   return setmetatable(obj, light)
+end
+
+-- Tag this light static (cacheable) or dynamic. Set by the consumer for lights
+-- whose world position + casters only translate with the camera (e.g. room
+-- lights), NOT for screen-fixed or moving lights (a player follow-lamp, hazards).
+function light:setStatic(b)
+  self.static = b and true or false
+  if not self.static then self._cacheValid = false end
+end
+
+-- Drop the cached contribution so it is re-rendered next frame. The consumer
+-- calls this when a caster within the light's range changes (door opens/closes,
+-- destruction) -- the one invalidation the library can't detect on its own.
+function light:invalidateShadowCache()
+  self._cacheValid = false
 end
 
 -- set position
@@ -34,8 +59,9 @@ function light:setPosition(x, y, z)
   if x ~= self.x or y ~= self.y or (z and z ~= self.z) then
     self.x = x
     self.y = y
-    if z then
+    if z and z ~= self.z then
       self.z = z
+      self._cacheValid = false -- z (height) changes the contribution; x/y do not
     end
   end
 end
@@ -67,6 +93,7 @@ function light:setColor(r, g, b)
   self.red = r
   self.green = g
   self.blue = b
+  self._cacheValid = false
 end
 
 -- get range
@@ -78,6 +105,7 @@ end
 function light:setRange(range)
   if range ~= self.range then
     self.range = range
+    self._cacheValid = false
   end
 end
 
@@ -91,6 +119,7 @@ function light:setDirection(direction)
     else
       self.direction = direction
     end
+    self._cacheValid = false
   end
 end
 
@@ -104,22 +133,26 @@ function light:setAngle(angle)
     else
       self.angle = angle
     end
+    self._cacheValid = false
   end
 end
 
 -- set glow size
 function light:setSmooth(smooth)
   self.smooth = smooth
+  self._cacheValid = false
 end
 
 -- set glow size
 function light:setGlowSize(size)
   self.glowSize = size
+  self._cacheValid = false
 end
 
 -- set glow strength
 function light:setGlowStrength(strength)
   self.glowStrength = strength
+  self._cacheValid = false
 end
 
 function light:isVisible()
