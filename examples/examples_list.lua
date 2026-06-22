@@ -9,6 +9,7 @@ local examples = {
   {"STI Example", "simple_tiled_impl.lua"},
   {"Only Postshader Example", "postshaders.lua"},
   {"Complex Example", "complex.lua"},
+  {"Software Render (static shadow cache)", "software_render.lua"},
 }
 local list, smallfont, bigfont, bigball, lightWorld, lightMouse
 
