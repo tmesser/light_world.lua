@@ -89,13 +89,17 @@ function light_world:refreshScreenSize(w, h)
   self.normalMap        = love.graphics.newCanvas(sw, sh)
   self.shadowMap        = love.graphics.newCanvas(sw, sh)
   self.glowMap          = love.graphics.newCanvas(w, h)
-  -- Screen-space aggregate of every static light's shadow contribution (see
-  -- drawShadows). Allocated lazily the first frame a static light exists so the
-  -- common (no-static) case carries no extra canvas; the size tracks sw,sh, so a
-  -- resize drops it and clears the cache to force a rebuild.
+  -- Screen-space aggregate of every static light's shadow contribution, and the
+  -- scratch canvas the scroll-patch self-blits through (see drawShadows). Both are
+  -- allocated lazily the first frame a static light exists so the common (no-static)
+  -- case carries no extra canvas; their size tracks sw,sh, so a resize drops them
+  -- and clears the cache state to force a rebuild. _aggSx,_aggSy is the anchor
+  -- light's screen position that the aggregate's whole-pixel grid currently sits at.
   self.static_shadow_buffer = nil
+  self._aggScratch          = nil
   self._staticValid         = false
   self._staticAnchor        = nil
+  self._aggSx, self._aggSy  = 0, 0
   -- Refraction and reflection are off unless a body of that kind is added, and
   -- their full-screen canvases are only ever touched by drawRefraction/
   -- drawReflection (themselves gated by the disable flags). Allocate them only
@@ -156,15 +160,25 @@ end
 -- extracted so the identical sequence can paint either the live shadow_buffer or
 -- the cached static aggregate. Uses shadowMap as per-light scratch. ss is the
 -- shadowScale and sl,st,ssc are the ss-folded camera transform (see drawShadows).
-function light_world:_drawLightShadow(light, target, l, t, s, ss, sl, st, ssc)
-  -- The bodies that can cast a shadow for this light are the on-screen visible
-  -- bodies that also fall within the light's range. Gather them once and reuse the
-  -- list for both the stencil and shadow passes below. casterCount tracks the live
-  -- length so the scratch table needs no clear.
+-- ax,ay shift the whole contribution (light + its casters) by that many canvas
+-- pixels -- the scroll-patch renders into the aggregate's snapped frame rather
+-- than the true screen position. clip, if given as {x,y,w,h} in canvas pixels,
+-- restricts output to that rectangle intersected with the light's box; a light
+-- whose box misses the clip is skipped entirely. bodies is the caster source list
+-- (visibleBodies for the live pass; for a cached static light it must be the full
+-- self.bodies so the cache's caster set is the camera-invariant world set -- a
+-- caster scrolling off-screen would otherwise drop from visibleBodies and make the
+-- cached shadow drift from a fresh render).
+function light_world:_drawLightShadow(light, target, l, t, s, ss, sl, st, ssc, ax, ay, clip, bodies)
+  ax, ay = ax or 0, ay or 0
+  bodies = bodies or self.visibleBodies
+  -- The bodies that can cast a shadow for this light are those within the light's
+  -- range. Gather them once and reuse the list for both the stencil and shadow
+  -- passes below. casterCount tracks the live length so the scratch needs no clear.
   local casters = self.shadowCasters
   local casterCount = 0
-  for k = 1, #self.visibleBodies do
-    local body = self.visibleBodies[k]
+  for k = 1, #bodies do
+    local body = bodies[k]
     if body:inLightRange(light) then
       casterCount = casterCount + 1
       casters[casterCount] = body
@@ -175,12 +189,20 @@ function light_world:_drawLightShadow(light, target, l, t, s, ss, sl, st, ssc)
   -- bounding box is the square centred on the light with half-width light.range*s.
   -- Restricting every per-pixel step below to that box with a scissor leaves the
   -- output identical while letting software rendering skip the rest of the screen.
-  -- Coords are in reduced-resolution (canvas) pixels: fold ss into them.
-  local cx, cy, r = (light.x + l/s) * s * ss, (light.y + t/s) * s * ss, light.range * s * ss
+  -- Coords are in reduced-resolution (canvas) pixels: fold ss and the ax,ay shift in.
+  local cx, cy, r = (light.x + l/s) * s * ss + ax, (light.y + t/s) * s * ss + ay, light.range * s * ss
   local bx = math.max(0, math.floor(cx - r))
   local by = math.max(0, math.floor(cy - r))
-  local bw = math.min(self.sw, math.ceil(cx + r)) - bx
-  local bh = math.min(self.sh, math.ceil(cy + r)) - by
+  local bx2 = math.min(self.sw, math.ceil(cx + r))
+  local by2 = math.min(self.sh, math.ceil(cy + r))
+  if clip then
+    if clip[1] > bx then bx = clip[1] end
+    if clip[2] > by then by = clip[2] end
+    if clip[1] + clip[3] < bx2 then bx2 = clip[1] + clip[3] end
+    if clip[2] + clip[4] < by2 then by2 = clip[2] + clip[4] end
+    if bx2 <= bx or by2 <= by then return end
+  end
+  local bw, bh = bx2 - bx, by2 - by
   local scissored = bw > 0 and bh > 0
   -- Canvas framebuffer origin is bottom-left while draw coords are top-left, and
   -- the scissor is in framebuffer space, so flip its y to line up with content.
@@ -191,7 +213,7 @@ function light_world:_drawLightShadow(light, target, l, t, s, ss, sl, st, ssc)
   love.graphics.clear()
   love.graphics.setCanvas()
 
-  util.drawto(self.shadowMap, sl, st, ssc, true, function()
+  util.drawto(self.shadowMap, sl + ax, st + ay, ssc, true, function()
     love.graphics.stencil(function()
       local angle = light.direction - (light.angle / 2.0)
       love.graphics.arc("fill", light.x, light.y, light.range, angle, angle + light.angle)
@@ -212,8 +234,8 @@ function light_world:_drawLightShadow(light, target, l, t, s, ss, sl, st, ssc)
 
   -- draw scene for this light using normals and shadowmap
   self.shadowShader:send('lightColor', {light.red, light.green, light.blue})
-  self.shadowShader:send("lightPosition", {(light.x + l/s) * s * ss, (light.y + t/s) * s * ss, (light.z * 10) / 255})
-  self.shadowShader:send('lightRange',light.range * s * ss)
+  self.shadowShader:send("lightPosition", {cx, cy, (light.z * 10) / 255})
+  self.shadowShader:send('lightRange', r)
   self.shadowShader:send("lightSmooth", light.smooth)
   self.shadowShader:send("lightGlow", {1.0 - light.glowSize, light.glowStrength})
   util.drawCanvasToCanvas(self.shadowMap, target, {
@@ -221,13 +243,79 @@ function light_world:_drawLightShadow(light, target, l, t, s, ss, sl, st, ssc)
     shader = self.shadowShader,
     stencil = function()
       local angle = light.direction - (light.angle / 2.0)
-      love.graphics.arc(
-        "fill", (light.x + l/s) * s * ss, (light.y + t/s) * s * ss, light.range * s * ss, angle, angle + light.angle
-      )
+      love.graphics.arc("fill", cx, cy, r, angle, angle + light.angle)
     end
   })
 
   if scissored then love.graphics.setScissor() end
+end
+
+-- Incrementally update the static aggregate for a camera scroll of (idx,idy) whole
+-- canvas pixels (computed by drawShadows so the carried content stays integer-
+-- aligned). The existing aggregate is self-blitted by that integer offset into a
+-- scratch canvas -- an integer shift resamples nothing, so the carried region is
+-- bit-preserved -- then the band uncovered by the shift, widened inward by the
+-- largest static range so a light entering from just off-screen is painted in
+-- full, is cleared and repainted from the static lights that overlap it. maxR is
+-- that largest range in canvas pixels. ax,ay place the repaint in the aggregate's
+-- snapped frame (the sub-pixel residue is applied later, on the composite stamp).
+function light_world:_scrollPatchStatic(idx, idy, maxR, l, t, s, ss, sl, st, ssc, ax, ay)
+  local sw, sh = self.sw, self.sh
+  self._aggScratch = self._aggScratch or love.graphics.newCanvas(sw, sh)
+
+  -- The repaint band is the strip the shift exposed (width |idx| / height |idy|)
+  -- grown inward by maxR, so a light entering from just off-screen is painted in
+  -- full. The vertical band spans full height; the horizontal band excludes the
+  -- vertical band's columns, so the two are disjoint (the corner is painted once).
+  -- The complement -- everything outside both bands -- is a single carried rectangle.
+  local vDepth = (idx ~= 0) and math.min(sw, math.ceil(math.abs(idx) + maxR)) or 0
+  local hDepth = (idy ~= 0) and math.min(sh, math.ceil(math.abs(idy) + maxR)) or 0
+  local vx, vw = 0, 0
+  if idx > 0 then vx, vw = 0, vDepth elseif idx < 0 then vx, vw = sw - vDepth, vDepth end
+  local hy, hh = 0, 0
+  if idy > 0 then hy, hh = 0, hDepth elseif idy < 0 then hy, hh = sh - hDepth, hDepth end
+  -- carried rectangle: the block opposite the exposed edges (band complement).
+  local cx = (idx > 0) and vDepth or 0
+  local cy = (idy > 0) and hDepth or 0
+  local cw, ch = sw - vDepth, sh - hDepth
+
+  -- Self-blit only the carried rectangle of the aggregate, shifted by (idx,idy),
+  -- into a cleared scratch -- so the band comes up transparent (zero) and needs no
+  -- separate clear (a clear rectangle is unreliable here: a transparent fill is
+  -- culled and a scissored clear() wipes the whole canvas). The copy is premultiplied
+  -- replace: the aggregate is lit rgb with ~zero alpha, so the default alphamultiply
+  -- would scale it away. An integer offset resamples nothing, so content is exact.
+  love.graphics.setCanvas(self._aggScratch)
+  love.graphics.clear()
+  love.graphics.setCanvas()
+  love.graphics.setScissor(cx, sh - (cy + ch), cw, ch)
+  util.drawto(self._aggScratch, 0, 0, 1, false, function()
+    love.graphics.setBlendMode("replace", "premultiplied")
+    love.graphics.setColor(1, 1, 1, 1)
+    love.graphics.draw(self.static_shadow_buffer, idx, idy)
+    love.graphics.setBlendMode("alpha")
+  end)
+  love.graphics.setScissor()
+  self.static_shadow_buffer, self._aggScratch = self._aggScratch, self.static_shadow_buffer
+
+  -- Paint the bands by adding every overlapping static light, clipped to the band
+  -- (the band is already zero from the scratch clear, so no clear is needed).
+  local function repaint(rx, ry, rw, rh)
+    if rw <= 0 or rh <= 0 then return end
+    local clip = {rx, ry, rw, rh}
+    for i = 1, #self.visibleLights do
+      local light = self.visibleLights[i]
+      if light.static then
+        self:_drawLightShadow(light, self.static_shadow_buffer, l, t, s, ss, sl, st, ssc, ax, ay, clip, self.bodies)
+      end
+    end
+  end
+
+  repaint(vx, 0, vw, sh)
+  -- horizontal band, with the vertical band's columns removed
+  local hx, hw = 0, sw
+  if idx > 0 then hx, hw = vw, sw - vw elseif idx < 0 then hx, hw = 0, sw - vw end
+  repaint(hx, hy, hw, hh)
 end
 
 -- draw normal shading
@@ -254,46 +342,79 @@ function light_world:drawShadows(l,t,w,h,s)
   self.shadowShader:send("invert_normal", self.normalInvert == true)
 
   -- Lights tagged static (light:setStatic(true)) are world-fixed: under camera
-  -- scroll they and their casters translate together, so each one's shadow
-  -- contribution is the same picture shifted -- it can be rendered once into a
-  -- screen-space aggregate and re-stamped, instead of recomputed every frame. The
-  -- aggregate is reusable when nothing invalidated a static light's contribution
-  -- (invalidateStaticShadows / a per-light setter clears the flags) AND the camera
-  -- has not scrolled since it was built. A static light's screen position is
-  -- tracked through an anchor light; any motion forces a full rebuild here (a later
-  -- step patches the scroll incrementally instead of rebuilding).
-  local hasStatic = false
-  local reuse = self._staticValid
+  -- scroll they and their casters translate together, so the whole set's shadow
+  -- contribution is one screen-space picture that merely shifts. It is rendered
+  -- once into an aggregate canvas and reused: while the camera is still it is
+  -- stamped as-is; while it scrolls the aggregate is shifted by the whole-pixel
+  -- part of the scroll and only the newly-exposed band is repainted (see
+  -- _scrollPatchStatic); a contribution change (invalidateStaticShadows or a
+  -- per-light setter clearing _cacheValid) forces a full rebuild. Camera
+  -- translation is read from an anchor static light, and the aggregate is kept on a
+  -- whole-pixel grid so the shifts never resample -- the leftover sub-pixel offset
+  -- rides the final stamp (resX,resY), resampled once and never fed back.
+  local hasStatic, invalidated, maxR = false, not self._staticValid, 0
   for i = 1, #self.visibleLights do
     local light = self.visibleLights[i]
     if light.static then
       hasStatic = true
-      if not light._cacheValid then reuse = false end
-    end
-  end
-  if reuse and self._staticAnchor then
-    if self._staticAnchor.x ~= self._anchorX or self._staticAnchor.y ~= self._anchorY then
-      reuse = false
+      if not light._cacheValid then invalidated = true end
+      local rr = light.range * s * ss
+      if rr > maxR then maxR = rr end
     end
   end
 
-  if hasStatic and not reuse then
+  local resX, resY = 0, 0
+  if hasStatic then
     self.static_shadow_buffer = self.static_shadow_buffer or love.graphics.newCanvas(self.sw, self.sh)
-    love.graphics.setCanvas( self.static_shadow_buffer )
-    love.graphics.clear()
-    love.graphics.setCanvas()
-    local anchor = nil
-    for i = 1, #self.visibleLights do
-      local light = self.visibleLights[i]
-      if light.static then
-        self:_drawLightShadow(light, self.static_shadow_buffer, l, t, s, ss, sl, st, ssc)
-        light._cacheValid = true
-        anchor = anchor or light
-      end
+    local anchor = self._staticAnchor
+    if anchor and not anchor.static then anchor = nil end
+
+    -- whole-pixel scroll to apply this frame, and whether an incremental patch is
+    -- viable (not invalidated, an anchor to measure from, and a shift small enough
+    -- that repainting its band beats rebuilding the whole aggregate).
+    local idx, idy, canPatch = 0, 0, false
+    if anchor and not invalidated then
+      local Tx = (anchor.x + l/s) * s * ss
+      local Ty = (anchor.y + t/s) * s * ss
+      idx = math.floor(Tx - self._aggSx + 0.5)
+      idy = math.floor(Ty - self._aggSy + 0.5)
+      canPatch = (math.abs(idx) + maxR < self.sw) and (math.abs(idy) + maxR < self.sh)
     end
-    self._staticValid  = true
-    self._staticAnchor = anchor
-    if anchor then self._anchorX, self._anchorY = anchor.x, anchor.y end
+
+    if not canPatch then
+      -- full rebuild: render every static light at its true position and anchor the
+      -- aggregate frame here, so this frame carries no residue and is exact.
+      love.graphics.setCanvas( self.static_shadow_buffer )
+      love.graphics.clear()
+      love.graphics.setCanvas()
+      local first = nil
+      for i = 1, #self.visibleLights do
+        local light = self.visibleLights[i]
+        if light.static then
+          self:_drawLightShadow(light, self.static_shadow_buffer, l, t, s, ss, sl, st, ssc, 0, 0, nil, self.bodies)
+          light._cacheValid = true
+          first = first or light
+        end
+      end
+      self._staticValid  = true
+      self._staticAnchor = first
+      if first then
+        self._aggSx = (first.x + l/s) * s * ss
+        self._aggSy = (first.y + t/s) * s * ss
+      end
+    elseif idx ~= 0 or idy ~= 0 then
+      -- incremental scroll: shift the aggregate by whole pixels and repaint the
+      -- exposed band in the snapped frame (offset by -residue); ride the residue on
+      -- the stamp below.
+      resX = (anchor.x + l/s) * s * ss - (self._aggSx + idx)
+      resY = (anchor.y + t/s) * s * ss - (self._aggSy + idy)
+      self:_scrollPatchStatic(idx, idy, maxR, l, t, s, ss, sl, st, ssc, -resX, -resY)
+      self._aggSx, self._aggSy = self._aggSx + idx, self._aggSy + idy
+    else
+      -- sub-pixel-only scroll: keep the aggregate, ride the residue on the stamp.
+      resX = (anchor.x + l/s) * s * ss - self._aggSx
+      resY = (anchor.y + t/s) * s * ss - self._aggSy
+    end
   end
 
   love.graphics.setCanvas( self.shadow_buffer )
@@ -302,13 +423,14 @@ function light_world:drawShadows(l,t,w,h,s)
 
   -- Stamp the cached static aggregate. The shadowShader writes lit rgb with alpha 1
   -- only where a light reached, so a premultiplied add deposits exactly those
-  -- contributions (a plain add would scale rgb by the accumulated alpha). Step 1
-  -- stamps at the build position (no offset); the scroll-patch step shifts it.
+  -- contributions (a plain add would scale rgb by the accumulated alpha). The
+  -- aggregate sits on a whole-pixel grid; resX,resY is the leftover sub-pixel shift
+  -- to its true screen position, resampled here once (never fed back, so no drift).
   if hasStatic then
     util.drawto(self.shadow_buffer, 0, 0, 1, false, function()
       love.graphics.setBlendMode("add", "premultiplied")
       love.graphics.setColor(1, 1, 1)
-      love.graphics.draw(self.static_shadow_buffer, 0, 0)
+      love.graphics.draw(self.static_shadow_buffer, resX, resY)
       love.graphics.setBlendMode("alpha")
     end)
   end
