@@ -79,8 +79,15 @@ function light_world:refreshScreenSize(w, h)
   self.normalMap        = love.graphics.newCanvas(w, h)
   self.shadowMap        = love.graphics.newCanvas(w, h)
   self.glowMap          = love.graphics.newCanvas(w, h)
-  self.refractionMap    = love.graphics.newCanvas(w, h)
-  self.reflectionMap    = love.graphics.newCanvas(w, h)
+  -- Refraction and reflection are off unless a body of that kind is added, and
+  -- their full-screen canvases are only ever touched by drawRefraction/
+  -- drawReflection (themselves gated by the disable flags). Allocate them only
+  -- when the feature is enabled so the common case carries two fewer canvases;
+  -- newRefraction/newReflection allocate on demand when they flip the flag.
+  self.refractionMap    = nil
+  self.reflectionMap    = nil
+  if not self.disableRefraction then self.refractionMap = love.graphics.newCanvas(w, h) end
+  if not self.disableReflection then self.reflectionMap = love.graphics.newCanvas(w, h) end
 
   self.post_shader:refreshScreenSize(w, h)
 end
@@ -344,10 +351,12 @@ function light_world:newImage(...) return self:newBody("image", ...) end
 
 function light_world:newRefraction(...)
   self.disableRefraction = false
+  self.refractionMap = self.refractionMap or love.graphics.newCanvas(self.w, self.h)
   return self:newBody("refraction", ...)
 end
 function light_world:newReflection(normal, ...)
   self.disableReflection = false
+  self.reflectionMap = self.reflectionMap or love.graphics.newCanvas(self.w, self.h)
   return self:newBody("reflection", ...)
 end
 
