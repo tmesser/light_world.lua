@@ -703,17 +703,27 @@ function body:drawPolyShadow(light)
   local lh = lightPosition * self.zheight
 
   local height_diff = (self.zheight - light.z)
-  if height_diff == 0 then -- prevent inf
-    height_diff = -0.001
-  end
-
+  -- A caster exactly as tall as the light (height_diff 0) casts an effectively
+  -- infinite radial shadow. The projection below divides by height_diff, so it is
+  -- special-cased: each edge vertex is pushed radially away from the light by a
+  -- large factor. Computing that relative to the light (light + (vertex-light)*K)
+  -- keeps it translation-invariant, where the old (zheight*L - z*V)/-0.001 pinned
+  -- the far points to absolute screen space -- harmless for a fresh per-frame
+  -- render but it made cached/scrolled shadows swim.
+  local degenerate = height_diff == 0
   for i = 1, #self.data, 2 do
     local vertex = vector(self.data[i], self.data[i + 1])
     local nextVertex = vector(self.data[(i + 2) % #self.data], self.data[(i + 2) % #self.data + 1])
     local startToEnd = nextVertex - vertex
     if vector(startToEnd.y, -startToEnd.x) * (vertex - lightPosition) > 0 then
-      local point1 = (lh - (vertex * light.z))/height_diff
-      local point2 = (lh - (nextVertex * light.z))/height_diff
+      local point1, point2
+      if degenerate then
+        point1 = lightPosition + (vertex - lightPosition) * 1000
+        point2 = lightPosition + (nextVertex - lightPosition) * 1000
+      else
+        point1 = (lh - (vertex * light.z))/height_diff
+        point2 = (lh - (nextVertex * light.z))/height_diff
+      end
       love.graphics.polygon("fill",
         vertex.x, vertex.y, point1.x, point1.y,
         point2.x, point2.y, nextVertex.x, nextVertex.y)
