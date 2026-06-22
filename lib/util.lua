@@ -37,7 +37,7 @@ function util.drawCanvasToCanvas(canvas, other_canvas, options)
       love.graphics.setColor(1,1,1)
     end
     if love.graphics.getCanvas() ~= canvas then
-      love.graphics.draw(canvas,0,0)
+      love.graphics.draw(canvas, 0, 0, 0, options["scale"] or 1, options["scale"] or 1)
     end
     if options["blendmode"] then
       love.graphics.setBlendMode("alpha")

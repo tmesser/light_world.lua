@@ -99,7 +99,7 @@ function post_shader:drawBloom(canvas, args)
   })
 end
 
-function post_shader:drawBlur(canvas, args)
+function post_shader:drawBlur(canvas, args, scratch)
   -- A separable blur needs ONE pass per axis. The previous version ran each axis
   -- through util.process, which applies the shader on BOTH legs of its ping-pong,
   -- so the blur cost four full-screen shader passes (each axis blurred twice). Two
@@ -107,13 +107,16 @@ function post_shader:drawBlur(canvas, args)
   -- so we widen the single pass by sqrt(2) (floored, so the shader's integer tap
   -- count matches its normaliser) to keep the look near-identical to the old double
   -- pass while halving the pass count -- the dominant software-render cost. The two
-  -- passes go through the post-shader's own back_buffer: blurv (horizontal) into it,
-  -- blurh (vertical) back onto the canvas. (util.process is left alone; bloom/
-  -- tilt_shift/drawShader still rely on its two-leg behaviour.)
+  -- passes go through an intermediate (blurv horizontal into it, blurh vertical back
+  -- onto the canvas). The intermediate defaults to back_buffer but a caller blurring
+  -- a non-full-screen canvas (e.g. a reduced-resolution shadow buffer) must pass a
+  -- `scratch` canvas of the SAME size, or the ping-pong samples mismatched extents.
+  -- (util.process is left alone; bloom/tilt_shift/drawShader still rely on its legs.)
+  local mid = scratch or self.back_buffer
   shaders['blurv'][1]:send("steps", math.floor((args[1] or 0.0) * 1.41421))
   shaders['blurh'][1]:send("steps", math.floor((args[2] or args[1] or 0.0) * 1.41421))
-  util.drawCanvasToCanvas(canvas, self.back_buffer, {shader = shaders['blurv'][1], blendmode = "alpha"})
-  util.drawCanvasToCanvas(self.back_buffer, canvas, {shader = shaders['blurh'][1], blendmode = "alpha"})
+  util.drawCanvasToCanvas(canvas, mid, {shader = shaders['blurv'][1], blendmode = "alpha"})
+  util.drawCanvasToCanvas(mid, canvas, {shader = shaders['blurh'][1], blendmode = "alpha"})
 end
 
 function post_shader:drawTiltShift(canvas, args)

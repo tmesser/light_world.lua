@@ -51,6 +51,7 @@ local function new(options)
   obj.reflectionStrength   = 16.0
   obj.reflectionVisibility = 1.0
   obj.shadowBlur           = 2.0
+  obj.shadowScale          = 1.0
   obj.glowBlur             = 1.0
   obj.glowTimer            = 0.0
   obj.glowDown             = false
@@ -74,10 +75,19 @@ function light_world:refreshScreenSize(w, h)
   w, h = w or love.graphics.getWidth(), h or love.graphics.getHeight()
 
   self.w, self.h        = w, h
+  -- The shadow pipeline (normalMap, per-light shadowMap, the accumulated
+  -- shadow_buffer + its blur) can render at a reduced resolution and be upscaled
+  -- at the final multiply composite. Shadows are low-frequency (heavily blurred),
+  -- so this trades a little softening for ~1/shadowScale^2 the fragment cost -- the
+  -- main lever on the software-render path. The scene/glow/refraction buffers,
+  -- which carry full-detail art, stay full resolution.
+  local ss              = self.shadowScale or 1.0
+  local sw, sh          = math.max(1, math.floor(w * ss)), math.max(1, math.floor(h * ss))
+  self.sw, self.sh      = sw, sh
   self.render_buffer    = love.graphics.newCanvas(w, h)
-  self.shadow_buffer    = love.graphics.newCanvas(w, h)
-  self.normalMap        = love.graphics.newCanvas(w, h)
-  self.shadowMap        = love.graphics.newCanvas(w, h)
+  self.shadow_buffer    = love.graphics.newCanvas(sw, sh)
+  self.normalMap        = love.graphics.newCanvas(sw, sh)
+  self.shadowMap        = love.graphics.newCanvas(sw, sh)
   self.glowMap          = love.graphics.newCanvas(w, h)
   -- Refraction and reflection are off unless a body of that kind is added, and
   -- their full-screen canvases are only ever touched by drawRefraction/
@@ -126,10 +136,19 @@ end
 
 -- draw normal shading
 function light_world:drawShadows(l,t,w,h,s)
+  -- The shadow pipeline renders into reduced-resolution canvases (size sw,sh =
+  -- w,h * shadowScale) and is upscaled at the final composite. Everything drawn
+  -- into those canvases is scaled by `ss`: the camera transform (sl,st,ssc) folds
+  -- ss into the translate+scale, while values the transform can't reach -- the
+  -- shadowShader's pixel-space uniforms, the scissor box, and the composite-stencil
+  -- arc -- are scaled by ss explicitly. At shadowScale=1 every ss factor is 1 and
+  -- this reduces exactly to the full-resolution path.
+  local ss = self.shadowScale or 1.0
+  local sl, st, ssc = l * ss, t * ss, s * ss
   love.graphics.setCanvas( self.normalMap )
   love.graphics.clear()
   love.graphics.setCanvas()
-  util.drawto(self.normalMap, l, t, s, false, function()
+  util.drawto(self.normalMap, sl, st, ssc, false, function()
     for i = 1, #self.visibleBodies do
       self.visibleBodies[i]:drawNormal()
     end
@@ -165,23 +184,24 @@ function light_world:drawShadows(l,t,w,h,s)
     -- and the full-screen shadowShader composite) to that box with a scissor leaves
     -- the output identical while letting software rendering skip the rest of the
     -- screen for each light. Clamp to the screen so the box stays on-canvas.
-    local cx, cy, r = (light.x + l/s) * s, (light.y + t/s) * s, light.range * s
+    -- bounding box in reduced-resolution (canvas) pixels: fold ss into the coords.
+    local cx, cy, r = (light.x + l/s) * s * ss, (light.y + t/s) * s * ss, light.range * s * ss
     local bx = math.max(0, math.floor(cx - r))
     local by = math.max(0, math.floor(cy - r))
-    local bw = math.min(self.w, math.ceil(cx + r)) - bx
-    local bh = math.min(self.h, math.ceil(cy + r)) - by
+    local bw = math.min(self.sw, math.ceil(cx + r)) - bx
+    local bh = math.min(self.sh, math.ceil(cy + r)) - by
     local scissored = bw > 0 and bh > 0
     -- These passes render to canvases, whose framebuffer origin is bottom-left
     -- while our draw coordinates are top-left; the scissor rectangle is measured
     -- in framebuffer space, so its y is flipped to line up with the content.
-    if scissored then love.graphics.setScissor(bx, self.h - (by + bh), bw, bh) end
+    if scissored then love.graphics.setScissor(bx, self.sh - (by + bh), bw, bh) end
 
     -- create shadow map for this light
     love.graphics.setCanvas( self.shadowMap )
     love.graphics.clear()
     love.graphics.setCanvas()
 
-    util.drawto(self.shadowMap, l, t, s, true, function()
+    util.drawto(self.shadowMap, sl, st, ssc, true, function()
       --I dont know if it uses both or just calls both
       love.graphics.stencil(function()
         local angle = light.direction - (light.angle / 2.0)
@@ -203,8 +223,8 @@ function light_world:drawShadows(l,t,w,h,s)
 
     -- draw scene for this light using normals and shadowmap
     self.shadowShader:send('lightColor', {light.red, light.green, light.blue})
-    self.shadowShader:send("lightPosition", {(light.x + l/s) * s, (light.y + t/s) * s, (light.z * 10) / 255})
-    self.shadowShader:send('lightRange',light.range * s)
+    self.shadowShader:send("lightPosition", {(light.x + l/s) * s * ss, (light.y + t/s) * s * ss, (light.z * 10) / 255})
+    self.shadowShader:send('lightRange',light.range * s * ss)
     self.shadowShader:send("lightSmooth", light.smooth)
     self.shadowShader:send("lightGlow", {1.0 - light.glowSize, light.glowStrength})
     util.drawCanvasToCanvas(self.shadowMap, self.shadow_buffer, {
@@ -213,7 +233,7 @@ function light_world:drawShadows(l,t,w,h,s)
       stencil = function()
         local angle = light.direction - (light.angle / 2.0)
         love.graphics.arc(
-          "fill", (light.x + l/s) * s, (light.y + t/s) * s, light.range * s, angle, angle + light.angle
+          "fill", (light.x + l/s) * s * ss, (light.y + t/s) * s * ss, light.range * s * ss, angle, angle + light.angle
         )
       end
     })
@@ -222,14 +242,18 @@ function light_world:drawShadows(l,t,w,h,s)
   end
 
   -- add in ambient color
-  util.drawto(self.shadow_buffer, l, t, s, false, function()
+  util.drawto(self.shadow_buffer, sl, st, ssc, false, function()
     love.graphics.setBlendMode("add")
     love.graphics.setColor({self.ambient[1], self.ambient[2], self.ambient[3]})
     love.graphics.rectangle("fill", -l/s, -t/s, w/s,h/s)
   end)
 
-  self.post_shader:drawBlur(self.shadow_buffer, {self.shadowBlur})
-  util.drawCanvasToCanvas(self.shadow_buffer, self.render_buffer, {blendmode = "multiply"})
+  -- Blur at the reduced resolution (shadowMap is free now, reuse it as the
+  -- same-size ping-pong scratch). Scale the radius by ss so the blur covers the
+  -- same SCREEN distance as full-res despite the coarser pixels.
+  self.post_shader:drawBlur(self.shadow_buffer, {self.shadowBlur * ss}, self.shadowMap)
+  -- Upscale the reduced-resolution shadow_buffer back to the full render_buffer.
+  util.drawCanvasToCanvas(self.shadow_buffer, self.render_buffer, {blendmode = "multiply", scale = 1 / ss})
   love.graphics.setStencilTest()
 end
 
