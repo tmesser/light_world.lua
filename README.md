@@ -7,7 +7,16 @@ A library for Love2d to create a dynamic lighting system, supporting:
 - Postshader effects
 - Animations with normal maps
 
-All of this is base of a previous version made by [PriorBlue](https://bitbucket.org/PriorBlue/love2d-light-and-shadow-engine),
+A fork of [tanema/light_world.lua](https://github.com/tanema/light_world.lua), itself
+based on a previous version made by [PriorBlue](https://bitbucket.org/PriorBlue/love2d-light-and-shadow-engine).
+
+## What this fork adds
+
+A **software-render path** — shadows on with no GPU (llvmpipe), ~3x faster. A half-res
+shadow pipeline (`LightWorld({shadowScale = 0.5})`) and a **static shadow cache**
+(`light:setStatic(true)` + `world:invalidateStaticShadows()`) that reuses world-fixed
+lights' shadows across camera scroll instead of recomputing them. The look is preserved;
+real GPUs are unaffected at the defaults. See [docs/software-rendering.md](docs/software-rendering.md).
 
 ## Installation
 
@@ -15,7 +24,9 @@ Copy and rename the lib folder into your project.
 
 ## How to use
 For more information please check out the [wiki](https://github.com/tanema/light_world.lua/wiki) and see the examples directory to see how it is fully used.
-This project can be run with love to see the demonstrations in action.
+Run `love .` for the example browser (including the "Software Render" demo — press SPACE
+to toggle the cache). Benchmarks: `love . bench <label> [scroll] [shadowScale]` and
+`love . benchdiff <a> <b>`; see [docs/software-rendering.md](docs/software-rendering.md).
 
 ```lua
 local LightWorld = require "lib" --the path to where light_world is (in this repo "lib")
@@ -53,3 +64,4 @@ end
 - @Buckle2000
 - Benoit Giannangeli @giann
 - Ivory @tiwe0
+- Tim Messer @tmesser (software-render fork)
