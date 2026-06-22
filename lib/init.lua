@@ -89,6 +89,13 @@ function light_world:refreshScreenSize(w, h)
   self.normalMap        = love.graphics.newCanvas(sw, sh)
   self.shadowMap        = love.graphics.newCanvas(sw, sh)
   self.glowMap          = love.graphics.newCanvas(w, h)
+  -- Screen-space aggregate of every static light's shadow contribution (see
+  -- drawShadows). Allocated lazily the first frame a static light exists so the
+  -- common (no-static) case carries no extra canvas; the size tracks sw,sh, so a
+  -- resize drops it and clears the cache to force a rebuild.
+  self.static_shadow_buffer = nil
+  self._staticValid         = false
+  self._staticAnchor        = nil
   -- Refraction and reflection are off unless a body of that kind is added, and
   -- their full-screen canvases are only ever touched by drawRefraction/
   -- drawReflection (themselves gated by the disable flags). Allocate them only
@@ -134,6 +141,95 @@ function light_world:draw(cb)
   self.post_shader:drawWith(self.render_buffer, self.l, self.t, self.s)
 end
 
+-- Drop the cached static-light shadow aggregate so it is rebuilt next frame. The
+-- consumer calls this when something within a static light's range changes the
+-- shadows it casts (a door opens, a wall is destroyed) -- the topology change the
+-- library cannot detect from light or camera motion on its own. A per-light
+-- light:invalidateShadowCache() (or any contribution-changing setter) has the
+-- same effect for that one light via its _cacheValid flag.
+function light_world:invalidateStaticShadows()
+  self._staticValid = false
+end
+
+-- Render one light's shadow contribution into `target` (a sw x sh canvas), adding
+-- it to whatever is already there. This is the per-light core of the shadow pass,
+-- extracted so the identical sequence can paint either the live shadow_buffer or
+-- the cached static aggregate. Uses shadowMap as per-light scratch. ss is the
+-- shadowScale and sl,st,ssc are the ss-folded camera transform (see drawShadows).
+function light_world:_drawLightShadow(light, target, l, t, s, ss, sl, st, ssc)
+  -- The bodies that can cast a shadow for this light are the on-screen visible
+  -- bodies that also fall within the light's range. Gather them once and reuse the
+  -- list for both the stencil and shadow passes below. casterCount tracks the live
+  -- length so the scratch table needs no clear.
+  local casters = self.shadowCasters
+  local casterCount = 0
+  for k = 1, #self.visibleBodies do
+    local body = self.visibleBodies[k]
+    if body:inLightRange(light) then
+      casterCount = casterCount + 1
+      casters[casterCount] = body
+    end
+  end
+
+  -- A light only affects the pixels inside its range arc, whose screen-space
+  -- bounding box is the square centred on the light with half-width light.range*s.
+  -- Restricting every per-pixel step below to that box with a scissor leaves the
+  -- output identical while letting software rendering skip the rest of the screen.
+  -- Coords are in reduced-resolution (canvas) pixels: fold ss into them.
+  local cx, cy, r = (light.x + l/s) * s * ss, (light.y + t/s) * s * ss, light.range * s * ss
+  local bx = math.max(0, math.floor(cx - r))
+  local by = math.max(0, math.floor(cy - r))
+  local bw = math.min(self.sw, math.ceil(cx + r)) - bx
+  local bh = math.min(self.sh, math.ceil(cy + r)) - by
+  local scissored = bw > 0 and bh > 0
+  -- Canvas framebuffer origin is bottom-left while draw coords are top-left, and
+  -- the scissor is in framebuffer space, so flip its y to line up with content.
+  if scissored then love.graphics.setScissor(bx, self.sh - (by + bh), bw, bh) end
+
+  -- create shadow map for this light
+  love.graphics.setCanvas( self.shadowMap )
+  love.graphics.clear()
+  love.graphics.setCanvas()
+
+  util.drawto(self.shadowMap, sl, st, ssc, true, function()
+    love.graphics.stencil(function()
+      local angle = light.direction - (light.angle / 2.0)
+      love.graphics.arc("fill", light.x, light.y, light.range, angle, angle + light.angle)
+    end)
+    love.graphics.setStencilTest("greater",0)
+    love.graphics.stencil(function()
+      love.graphics.setShader(self.image_mask)
+      for k = 1, casterCount do
+        casters[k]:drawStencil()
+      end
+      love.graphics.setShader()
+    end)
+    love.graphics.setStencilTest("equal", 0)
+    for k = 1, casterCount do
+      casters[k]:drawShadow(light)
+    end
+  end)
+
+  -- draw scene for this light using normals and shadowmap
+  self.shadowShader:send('lightColor', {light.red, light.green, light.blue})
+  self.shadowShader:send("lightPosition", {(light.x + l/s) * s * ss, (light.y + t/s) * s * ss, (light.z * 10) / 255})
+  self.shadowShader:send('lightRange',light.range * s * ss)
+  self.shadowShader:send("lightSmooth", light.smooth)
+  self.shadowShader:send("lightGlow", {1.0 - light.glowSize, light.glowStrength})
+  util.drawCanvasToCanvas(self.shadowMap, target, {
+    blendmode = 'add',
+    shader = self.shadowShader,
+    stencil = function()
+      local angle = light.direction - (light.angle / 2.0)
+      love.graphics.arc(
+        "fill", (light.x + l/s) * s * ss, (light.y + t/s) * s * ss, light.range * s * ss, angle, angle + light.angle
+      )
+    end
+  })
+
+  if scissored then love.graphics.setScissor() end
+end
+
 -- draw normal shading
 function light_world:drawShadows(l,t,w,h,s)
   -- The shadow pipeline renders into reduced-resolution canvases (size sw,sh =
@@ -157,88 +253,74 @@ function light_world:drawShadows(l,t,w,h,s)
   self.shadowShader:send('normalMap', self.normalMap)
   self.shadowShader:send("invert_normal", self.normalInvert == true)
 
+  -- Lights tagged static (light:setStatic(true)) are world-fixed: under camera
+  -- scroll they and their casters translate together, so each one's shadow
+  -- contribution is the same picture shifted -- it can be rendered once into a
+  -- screen-space aggregate and re-stamped, instead of recomputed every frame. The
+  -- aggregate is reusable when nothing invalidated a static light's contribution
+  -- (invalidateStaticShadows / a per-light setter clears the flags) AND the camera
+  -- has not scrolled since it was built. A static light's screen position is
+  -- tracked through an anchor light; any motion forces a full rebuild here (a later
+  -- step patches the scroll incrementally instead of rebuilding).
+  local hasStatic = false
+  local reuse = self._staticValid
+  for i = 1, #self.visibleLights do
+    local light = self.visibleLights[i]
+    if light.static then
+      hasStatic = true
+      if not light._cacheValid then reuse = false end
+    end
+  end
+  if reuse and self._staticAnchor then
+    if self._staticAnchor.x ~= self._anchorX or self._staticAnchor.y ~= self._anchorY then
+      reuse = false
+    end
+  end
+
+  if hasStatic and not reuse then
+    self.static_shadow_buffer = self.static_shadow_buffer or love.graphics.newCanvas(self.sw, self.sh)
+    love.graphics.setCanvas( self.static_shadow_buffer )
+    love.graphics.clear()
+    love.graphics.setCanvas()
+    local anchor = nil
+    for i = 1, #self.visibleLights do
+      local light = self.visibleLights[i]
+      if light.static then
+        self:_drawLightShadow(light, self.static_shadow_buffer, l, t, s, ss, sl, st, ssc)
+        light._cacheValid = true
+        anchor = anchor or light
+      end
+    end
+    self._staticValid  = true
+    self._staticAnchor = anchor
+    if anchor then self._anchorX, self._anchorY = anchor.x, anchor.y end
+  end
+
   love.graphics.setCanvas( self.shadow_buffer )
   love.graphics.clear()
   love.graphics.setCanvas()
-  local casters = self.shadowCasters
+
+  -- Stamp the cached static aggregate. The shadowShader writes lit rgb with alpha 1
+  -- only where a light reached, so a premultiplied add deposits exactly those
+  -- contributions (a plain add would scale rgb by the accumulated alpha). Step 1
+  -- stamps at the build position (no offset); the scroll-patch step shifts it.
+  if hasStatic then
+    util.drawto(self.shadow_buffer, 0, 0, 1, false, function()
+      love.graphics.setBlendMode("add", "premultiplied")
+      love.graphics.setColor(1, 1, 1)
+      love.graphics.draw(self.static_shadow_buffer, 0, 0)
+      love.graphics.setBlendMode("alpha")
+    end)
+  end
+
+  -- Render the dynamic (non-static) lights live on top. Add-blend clamping is
+  -- order-independent for non-negative contributions, so grouping static-then-
+  -- dynamic produces the same result as the original interleaved accumulation.
   for i = 1, #self.visibleLights do
     local light = self.visibleLights[i]
-
-    -- The bodies that can cast a shadow for this light are the on-screen visible
-    -- bodies (self.visibleBodies, already filtered by isVisible in :update) that
-    -- also fall within the light's range. Gather them once and reuse the list for
-    -- both the stencil and shadow passes below, instead of rescanning every body
-    -- twice. casterCount tracks the live length so the scratch table needs no clear.
-    local casterCount = 0
-    for k = 1, #self.visibleBodies do
-      local body = self.visibleBodies[k]
-      if body:inLightRange(light) then
-        casterCount = casterCount + 1
-        casters[casterCount] = body
-      end
+    if not light.static then
+      self:_drawLightShadow(light, self.shadow_buffer, l, t, s, ss, sl, st, ssc)
     end
-
-    -- A light only affects the pixels inside its range arc, whose screen-space
-    -- bounding box is the square centred on the light with half-width light.range*s.
-    -- Restricting every per-pixel step below (the shadowMap clear, the shadow pass
-    -- and the full-screen shadowShader composite) to that box with a scissor leaves
-    -- the output identical while letting software rendering skip the rest of the
-    -- screen for each light. Clamp to the screen so the box stays on-canvas.
-    -- bounding box in reduced-resolution (canvas) pixels: fold ss into the coords.
-    local cx, cy, r = (light.x + l/s) * s * ss, (light.y + t/s) * s * ss, light.range * s * ss
-    local bx = math.max(0, math.floor(cx - r))
-    local by = math.max(0, math.floor(cy - r))
-    local bw = math.min(self.sw, math.ceil(cx + r)) - bx
-    local bh = math.min(self.sh, math.ceil(cy + r)) - by
-    local scissored = bw > 0 and bh > 0
-    -- These passes render to canvases, whose framebuffer origin is bottom-left
-    -- while our draw coordinates are top-left; the scissor rectangle is measured
-    -- in framebuffer space, so its y is flipped to line up with the content.
-    if scissored then love.graphics.setScissor(bx, self.sh - (by + bh), bw, bh) end
-
-    -- create shadow map for this light
-    love.graphics.setCanvas( self.shadowMap )
-    love.graphics.clear()
-    love.graphics.setCanvas()
-
-    util.drawto(self.shadowMap, sl, st, ssc, true, function()
-      --I dont know if it uses both or just calls both
-      love.graphics.stencil(function()
-        local angle = light.direction - (light.angle / 2.0)
-        love.graphics.arc("fill", light.x, light.y, light.range, angle, angle + light.angle)
-      end)
-      love.graphics.setStencilTest("greater",0)
-      love.graphics.stencil(function()
-        love.graphics.setShader(self.image_mask)
-        for k = 1, casterCount do
-          casters[k]:drawStencil()
-        end
-        love.graphics.setShader()
-      end)
-      love.graphics.setStencilTest("equal", 0)
-      for k = 1, casterCount do
-        casters[k]:drawShadow(light)
-      end
-    end)
-
-    -- draw scene for this light using normals and shadowmap
-    self.shadowShader:send('lightColor', {light.red, light.green, light.blue})
-    self.shadowShader:send("lightPosition", {(light.x + l/s) * s * ss, (light.y + t/s) * s * ss, (light.z * 10) / 255})
-    self.shadowShader:send('lightRange',light.range * s * ss)
-    self.shadowShader:send("lightSmooth", light.smooth)
-    self.shadowShader:send("lightGlow", {1.0 - light.glowSize, light.glowStrength})
-    util.drawCanvasToCanvas(self.shadowMap, self.shadow_buffer, {
-      blendmode = 'add',
-      shader = self.shadowShader,
-      stencil = function()
-        local angle = light.direction - (light.angle / 2.0)
-        love.graphics.arc(
-          "fill", (light.x + l/s) * s * ss, (light.y + t/s) * s * ss, light.range * s * ss, angle, angle + light.angle
-        )
-      end
-    })
-
-    if scissored then love.graphics.setScissor() end
   end
 
   -- add in ambient color
