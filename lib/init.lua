@@ -31,6 +31,14 @@ local PostShader = require(_PACKAGE..'postshader')
 local light_world = {}
 light_world.__index = light_world
 
+-- median of a non-empty array (sorts in place). Used to derive the camera scroll
+-- from the per-frame movement of the visible static lights: most move by the true
+-- scroll, so the median rejects any whose screen position went stale.
+local function median(t)
+  table.sort(t)
+  return t[math.ceil(#t / 2)]
+end
+
 light_world.image_mask       = util.loadShader(_PACKAGE.."/shaders/image_mask.glsl")
 light_world.shadowShader     = util.loadShader(_PACKAGE.."/shaders/shadow.glsl")
 light_world.refractionShader = util.loadShader(_PACKAGE.."/shaders/refraction.glsl")
@@ -93,13 +101,13 @@ function light_world:refreshScreenSize(w, h)
   -- scratch canvas the scroll-patch self-blits through (see drawShadows). Both are
   -- allocated lazily the first frame a static light exists so the common (no-static)
   -- case carries no extra canvas; their size tracks sw,sh, so a resize drops them
-  -- and clears the cache state to force a rebuild. _aggSx,_aggSy is the anchor
-  -- light's screen position that the aggregate's whole-pixel grid currently sits at.
-  self.static_shadow_buffer = nil
-  self._aggScratch          = nil
-  self._staticValid         = false
-  self._staticAnchor        = nil
-  self._aggSx, self._aggSy  = 0, 0
+  -- and clears the cache state to force a rebuild. _aggResX,_aggResY is the
+  -- sub-pixel residue between the aggregate's whole-pixel grid and the true scroll.
+  self.static_shadow_buffer  = nil
+  self._aggScratch           = nil
+  self._staticValid          = false
+  self._aggResX, self._aggResY = 0, 0
+  self._aggStamp             = 0
   -- Refraction and reflection are off unless a body of that kind is added, and
   -- their full-screen canvases are only ever touched by drawRefraction/
   -- drawReflection (themselves gated by the disable flags). Allocate them only
@@ -172,24 +180,15 @@ end
 function light_world:_drawLightShadow(light, target, l, t, s, ss, sl, st, ssc, ax, ay, clip, bodies)
   ax, ay = ax or 0, ay or 0
   bodies = bodies or self.visibleBodies
-  -- The bodies that can cast a shadow for this light are those within the light's
-  -- range. Gather them once and reuse the list for both the stencil and shadow
-  -- passes below. casterCount tracks the live length so the scratch needs no clear.
-  local casters = self.shadowCasters
-  local casterCount = 0
-  for k = 1, #bodies do
-    local body = bodies[k]
-    if body:inLightRange(light) then
-      casterCount = casterCount + 1
-      casters[casterCount] = body
-    end
-  end
 
   -- A light only affects the pixels inside its range arc, whose screen-space
   -- bounding box is the square centred on the light with half-width light.range*s.
   -- Restricting every per-pixel step below to that box with a scissor leaves the
   -- output identical while letting software rendering skip the rest of the screen.
   -- Coords are in reduced-resolution (canvas) pixels: fold ss and the ax,ay shift in.
+  -- Resolve the box (and the clip intersection) FIRST and bail before gathering any
+  -- casters -- during a scroll-patch most lights miss the thin repaint strip, and
+  -- the caster scan over every body is the expensive part to skip.
   local cx, cy, r = (light.x + l/s) * s * ss + ax, (light.y + t/s) * s * ss + ay, light.range * s * ss
   local bx = math.max(0, math.floor(cx - r))
   local by = math.max(0, math.floor(cy - r))
@@ -204,6 +203,20 @@ function light_world:_drawLightShadow(light, target, l, t, s, ss, sl, st, ssc, a
   end
   local bw, bh = bx2 - bx, by2 - by
   local scissored = bw > 0 and bh > 0
+
+  -- The bodies that can cast a shadow for this light are those within the light's
+  -- range. Gather them once and reuse the list for both the stencil and shadow
+  -- passes below. casterCount tracks the live length so the scratch needs no clear.
+  local casters = self.shadowCasters
+  local casterCount = 0
+  for k = 1, #bodies do
+    local body = bodies[k]
+    if body:inLightRange(light) then
+      casterCount = casterCount + 1
+      casters[casterCount] = body
+    end
+  end
+
   -- Canvas framebuffer origin is bottom-left while draw coords are top-left, and
   -- the scissor is in framebuffer space, so flip its y to line up with content.
   if scissored then love.graphics.setScissor(bx, self.sh - (by + bh), bw, bh) end
@@ -264,12 +277,15 @@ function light_world:_scrollPatchStatic(idx, idy, maxR, l, t, s, ss, sl, st, ssc
   self._aggScratch = self._aggScratch or love.graphics.newCanvas(sw, sh)
 
   -- The repaint band is the strip the shift exposed (width |idx| / height |idy|)
-  -- grown inward by maxR, so a light entering from just off-screen is painted in
-  -- full. The vertical band spans full height; the horizontal band excludes the
-  -- vertical band's columns, so the two are disjoint (the corner is painted once).
-  -- The complement -- everything outside both bands -- is a single carried rectangle.
-  local vDepth = (idx ~= 0) and math.min(sw, math.ceil(math.abs(idx) + maxR)) or 0
-  local hDepth = (idy ~= 0) and math.min(sh, math.ceil(math.abs(idy) + maxR)) or 0
+  -- only as wide as the shift exposed (|idx| / |idy|, plus a 1px guard). Everything
+  -- else is correctly carried by the self-blit, so it needs no repaint -- a light
+  -- entering from off-screen builds up its contribution strip-by-strip across frames
+  -- (each sliver painted once as it is exposed, then carried), so the band never has
+  -- to be range-deep. The vertical band spans full height; the horizontal band
+  -- excludes the vertical band's columns so the two are disjoint (corner painted
+  -- once). The complement -- everything outside both -- is a single carried rectangle.
+  local vDepth = (idx ~= 0) and math.min(sw, math.abs(idx) + 1) or 0
+  local hDepth = (idy ~= 0) and math.min(sh, math.abs(idy) + 1) or 0
   local vx, vw = 0, 0
   if idx > 0 then vx, vw = 0, vDepth elseif idx < 0 then vx, vw = sw - vDepth, vDepth end
   local hy, hh = 0, 0
@@ -344,15 +360,20 @@ function light_world:drawShadows(l,t,w,h,s)
   -- Lights tagged static (light:setStatic(true)) are world-fixed: under camera
   -- scroll they and their casters translate together, so the whole set's shadow
   -- contribution is one screen-space picture that merely shifts. It is rendered
-  -- once into an aggregate canvas and reused: while the camera is still it is
-  -- stamped as-is; while it scrolls the aggregate is shifted by the whole-pixel
-  -- part of the scroll and only the newly-exposed band is repainted (see
-  -- _scrollPatchStatic); a contribution change (invalidateStaticShadows or a
-  -- per-light setter clearing _cacheValid) forces a full rebuild. Camera
-  -- translation is read from an anchor static light, and the aggregate is kept on a
-  -- whole-pixel grid so the shifts never resample -- the leftover sub-pixel offset
-  -- rides the final stamp (resX,resY), resampled once and never fed back.
+  -- once into an aggregate canvas and reused: while still it is stamped as-is; while
+  -- it scrolls the aggregate is shifted by the whole-pixel part of the scroll and
+  -- only the newly-exposed strip is repainted (see _scrollPatchStatic); a
+  -- contribution change (invalidateStaticShadows or a per-light setter clearing
+  -- _cacheValid) forces a full rebuild. The scroll is measured as the MEDIAN of the
+  -- visible static lights' per-frame screen movement -- robust to a light whose
+  -- position goes stale (off-screen in a pooled / screen-fed consumer), which a
+  -- single-anchor reading would mistake for the camera stopping. The aggregate is
+  -- kept on a whole-pixel grid so the shifts never resample; the leftover sub-pixel
+  -- residue rides the final stamp (resX,resY), resampled once and never fed back.
+  self._aggStamp = self._aggStamp + 1
+  local stamp = self._aggStamp
   local hasStatic, invalidated, maxR = false, not self._staticValid, 0
+  local dxs, dys = {}, {}
   for i = 1, #self.visibleLights do
     local light = self.visibleLights[i]
     if light.static then
@@ -360,60 +381,59 @@ function light_world:drawShadows(l,t,w,h,s)
       if not light._cacheValid then invalidated = true end
       local rr = light.range * s * ss
       if rr > maxR then maxR = rr end
+      -- record this light's screen position; if it was visible last frame, its
+      -- movement since then is one sample of the camera scroll.
+      local lsx, lsy = (light.x + l/s) * s * ss, (light.y + t/s) * s * ss
+      if light._psStamp == stamp - 1 then
+        dxs[#dxs + 1] = lsx - light._psx
+        dys[#dys + 1] = lsy - light._psy
+      end
+      light._psx, light._psy, light._psStamp = lsx, lsy, stamp
     end
   end
 
   local resX, resY = 0, 0
   if hasStatic then
     self.static_shadow_buffer = self.static_shadow_buffer or love.graphics.newCanvas(self.sw, self.sh)
-    local anchor = self._staticAnchor
-    if anchor and not anchor.static then anchor = nil end
 
-    -- whole-pixel scroll to apply this frame, and whether an incremental patch is
-    -- viable (not invalidated, an anchor to measure from, and a shift small enough
-    -- that repainting its band beats rebuilding the whole aggregate).
+    -- whole-pixel scroll to apply this frame (accumulate the median delta into the
+    -- residue, snap off the integer part), and whether an incremental patch is
+    -- viable (have a measured scroll, not invalidated, shift small enough that
+    -- repainting beats a rebuild).
     local idx, idy, canPatch = 0, 0, false
-    if anchor and not invalidated then
-      local Tx = (anchor.x + l/s) * s * ss
-      local Ty = (anchor.y + t/s) * s * ss
-      idx = math.floor(Tx - self._aggSx + 0.5)
-      idy = math.floor(Ty - self._aggSy + 0.5)
+    if self._staticValid and not invalidated and #dxs > 0 then
+      self._aggResX = self._aggResX + median(dxs)
+      self._aggResY = self._aggResY + median(dys)
+      idx = math.floor(self._aggResX + 0.5)
+      idy = math.floor(self._aggResY + 0.5)
       canPatch = (math.abs(idx) + maxR < self.sw) and (math.abs(idy) + maxR < self.sh)
     end
 
     if not canPatch then
-      -- full rebuild: render every static light at its true position and anchor the
-      -- aggregate frame here, so this frame carries no residue and is exact.
+      -- full rebuild: render every static light at its true position; the aggregate
+      -- frame is now exactly the true scroll, so the residue resets to zero.
       love.graphics.setCanvas( self.static_shadow_buffer )
       love.graphics.clear()
       love.graphics.setCanvas()
-      local first = nil
       for i = 1, #self.visibleLights do
         local light = self.visibleLights[i]
         if light.static then
           self:_drawLightShadow(light, self.static_shadow_buffer, l, t, s, ss, sl, st, ssc, 0, 0, nil, self.bodies)
           light._cacheValid = true
-          first = first or light
         end
       end
-      self._staticValid  = true
-      self._staticAnchor = first
-      if first then
-        self._aggSx = (first.x + l/s) * s * ss
-        self._aggSy = (first.y + t/s) * s * ss
-      end
+      self._staticValid = true
+      self._aggResX, self._aggResY = 0, 0
     elseif idx ~= 0 or idy ~= 0 then
       -- incremental scroll: shift the aggregate by whole pixels and repaint the
-      -- exposed band in the snapped frame (offset by -residue); ride the residue on
+      -- exposed strip in the snapped frame (offset by -residue); ride the residue on
       -- the stamp below.
-      resX = (anchor.x + l/s) * s * ss - (self._aggSx + idx)
-      resY = (anchor.y + t/s) * s * ss - (self._aggSy + idy)
+      self._aggResX, self._aggResY = self._aggResX - idx, self._aggResY - idy
+      resX, resY = self._aggResX, self._aggResY
       self:_scrollPatchStatic(idx, idy, maxR, l, t, s, ss, sl, st, ssc, -resX, -resY)
-      self._aggSx, self._aggSy = self._aggSx + idx, self._aggSy + idy
     else
-      -- sub-pixel-only scroll: keep the aggregate, ride the residue on the stamp.
-      resX = (anchor.x + l/s) * s * ss - self._aggSx
-      resY = (anchor.y + t/s) * s * ss - self._aggSy
+      -- sub-pixel-only scroll: keep the aggregate, ride the accumulated residue.
+      resX, resY = self._aggResX, self._aggResY
     end
   end
 

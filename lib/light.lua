@@ -34,6 +34,13 @@ local function new(x, y, r, g, b, range)
     -- only where the aggregate is stamped changes.
     static = false,
     _cacheValid = false,
+    -- previous on-screen position (and the frame stamp it was recorded at) used to
+    -- measure this light's per-frame screen movement; the aggregate's scroll delta
+    -- is the median of these across all visible static lights, so a light whose
+    -- position goes stale (off-screen in a pooled/screen-fed consumer) can't skew it.
+    _psx = 0,
+    _psy = 0,
+    _psStamp = -1,
   }
 
   return setmetatable(obj, light)
