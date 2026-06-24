@@ -163,6 +163,30 @@ function light_world:invalidateStaticShadows()
   self._staticValid = false
 end
 
+-- Gather (into light._staticCasters, reusing the table) the bodies in a static
+-- light's range. The set is camera-invariant -- a static light and its casters
+-- translate together under scroll -- so it is built once per static light at the
+-- aggregate's full rebuild and reused on every scroll-patch band frame instead of
+-- rescanning all self.bodies per light per frame. Any change that alters the
+-- contribution forces a full rebuild (see drawShadows), which refreshes these lists,
+-- so their validity rides the aggregate's own invalidation contract. The scan order
+-- matches the inline scan in _drawLightShadow so the cached and freshly-scanned draws
+-- are identical. Returns the list as {n=count, [1..n]=body}.
+function light_world:_gatherStaticCasters(light)
+  local cl = light._staticCasters
+  if not cl then cl = {}; light._staticCasters = cl end
+  local bodies, n = self.bodies, 0
+  for k = 1, #bodies do
+    local body = bodies[k]
+    if body:inLightRange(light) then
+      n = n + 1
+      cl[n] = body
+    end
+  end
+  cl.n = n
+  return cl
+end
+
 -- Render one light's shadow contribution into `target` (a sw x sh canvas), adding
 -- it to whatever is already there. This is the per-light core of the shadow pass,
 -- extracted so the identical sequence can paint either the live shadow_buffer or
@@ -177,7 +201,12 @@ end
 -- self.bodies so the cache's caster set is the camera-invariant world set -- a
 -- caster scrolling off-screen would otherwise drop from visibleBodies and make the
 -- cached shadow drift from a fresh render).
-function light_world:_drawLightShadow(light, target, l, t, s, ss, sl, st, ssc, ax, ay, clip, bodies)
+-- casterList, if given as {n=count, [1..n]=body}, is a precomputed in-range caster
+-- set for this light (see _gatherStaticCasters); it replaces the per-call scan over
+-- `bodies` -- the hot saving for the static aggregate's scroll-patch band, where the
+-- same camera-invariant set would otherwise be rescanned for every static light every
+-- scroll frame. When nil the casters are gathered from `bodies` as before.
+function light_world:_drawLightShadow(light, target, l, t, s, ss, sl, st, ssc, ax, ay, clip, bodies, casterList)
   ax, ay = ax or 0, ay or 0
   bodies = bodies or self.visibleBodies
 
@@ -205,15 +234,21 @@ function light_world:_drawLightShadow(light, target, l, t, s, ss, sl, st, ssc, a
   local scissored = bw > 0 and bh > 0
 
   -- The bodies that can cast a shadow for this light are those within the light's
-  -- range. Gather them once and reuse the list for both the stencil and shadow
-  -- passes below. casterCount tracks the live length so the scratch needs no clear.
-  local casters = self.shadowCasters
-  local casterCount = 0
-  for k = 1, #bodies do
-    local body = bodies[k]
-    if body:inLightRange(light) then
-      casterCount = casterCount + 1
-      casters[casterCount] = body
+  -- range, reused for both the stencil and shadow passes below. A precomputed
+  -- casterList is used as-is (its n is the live length); otherwise gather over
+  -- `bodies` into the shared scratch, where casterCount tracks the live length so it
+  -- needs no clear.
+  local casters, casterCount
+  if casterList then
+    casters, casterCount = casterList, casterList.n
+  else
+    casters, casterCount = self.shadowCasters, 0
+    for k = 1, #bodies do
+      local body = bodies[k]
+      if body:inLightRange(light) then
+        casterCount = casterCount + 1
+        casters[casterCount] = body
+      end
     end
   end
 
@@ -322,7 +357,9 @@ function light_world:_scrollPatchStatic(idx, idy, maxR, l, t, s, ss, sl, st, ssc
     for i = 1, #self.visibleLights do
       local light = self.visibleLights[i]
       if light.static then
-        self:_drawLightShadow(light, self.static_shadow_buffer, l, t, s, ss, sl, st, ssc, ax, ay, clip, self.bodies)
+        -- Reuse the caster set gathered at the last rebuild (light._staticCasters);
+        -- if it is somehow absent, _drawLightShadow falls back to scanning self.bodies.
+        self:_drawLightShadow(light, self.static_shadow_buffer, l, t, s, ss, sl, st, ssc, ax, ay, clip, self.bodies, light._staticCasters)
       end
     end
   end
@@ -418,7 +455,9 @@ function light_world:drawShadows(l,t,w,h,s)
       for i = 1, #self.visibleLights do
         local light = self.visibleLights[i]
         if light.static then
-          self:_drawLightShadow(light, self.static_shadow_buffer, l, t, s, ss, sl, st, ssc, 0, 0, nil, self.bodies)
+          -- Build this light's camera-invariant caster set here, at the rebuild, and
+          -- reuse it on the scroll-patch band frames until the next rebuild.
+          self:_drawLightShadow(light, self.static_shadow_buffer, l, t, s, ss, sl, st, ssc, 0, 0, nil, self.bodies, self:_gatherStaticCasters(light))
           light._cacheValid = true
         end
       end
