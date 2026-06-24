@@ -251,6 +251,10 @@ function light_world:_drawLightShadow(light, target, l, t, s, ss, sl, st, ssc, a
   self.shadowShader:send('lightRange', r)
   self.shadowShader:send("lightSmooth", light.smooth)
   self.shadowShader:send("lightGlow", {1.0 - light.glowSize, light.glowStrength})
+  -- The shadowMap is painted at (ax,ay), so the screen-aligned normalMap must be read
+  -- shifted back by the same amount to line the surface normals up. Nonzero only for
+  -- the offset static-aggregate scroll-patch; the live passes draw at ax,ay = 0.
+  self.shadowShader:send("normalOffset", {ax / self.sw, ay / self.sh})
   util.drawCanvasToCanvas(self.shadowMap, target, {
     blendmode = 'add',
     shader = self.shadowShader,

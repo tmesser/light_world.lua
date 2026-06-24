@@ -11,6 +11,9 @@ extern float lightRange;      //the range of the light
 extern float lightSmooth;     //smoothing of the lights attenuation
 extern vec2 lightGlow;        //how brightly the light bulb part glows
 extern bool  invert_normal;   //if the light should invert normals
+extern vec2  normalOffset;    //uv shift to read the screen-aligned normalMap when the
+                              //target is painted at an offset (the static aggregate's
+                              //scroll-patch band); zero for the live screen-aligned passes
 
 vec4 effect(vec4 color, Image texture, vec2 texture_coords, vec2 pixel_coords) {
   float dist = distance(lightPosition, vec3(pixel_coords, 1.0));
@@ -18,7 +21,10 @@ vec4 effect(vec4 color, Image texture, vec2 texture_coords, vec2 pixel_coords) {
     return vec4(0.0, 0.0, 0.0, 1.0);
   }else{
     vec4 shadowColor = Texel(texture, texture_coords);
-    vec4 normalColor = Texel(normalMap, texture_coords);
+    // The shadowMap (texture) is painted at the same offset as this target, so it is
+    // read straight; the normalMap stays screen-aligned, so undo the target offset to
+    // read the surface normal at the pixel's true screen position.
+    vec4 normalColor = Texel(normalMap, texture_coords - normalOffset);
     vec4 pixel;
     //calculate attenuation of light based on the distance
     float att = clamp((1.0 - dist / lightRange) / lightSmooth, 0.0, 1.0);
