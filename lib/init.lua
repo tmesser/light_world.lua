@@ -68,6 +68,10 @@ local function new(options)
   obj.disableMaterial      = false
   obj.disableReflection    = true
   obj.disableRefraction    = true
+  -- Opt-in: skip the per-frame normalMap pass for scenes with no normal-mapped
+  -- casters (flat-tile worlds), forcing the shader's cheap attenuation branch. Off by
+  -- default (normal shading preserved); see drawShadows.
+  obj.disableNormalMap     = false
 
   options = options or {}
   for k, v in pairs(options) do obj[k] = v end
@@ -345,16 +349,31 @@ function light_world:drawShadows(l,t,w,h,s)
   -- this reduces exactly to the full-resolution path.
   local ss = self.shadowScale or 1.0
   local sl, st, ssc = l * ss, t * ss, s * ss
-  love.graphics.setCanvas( self.normalMap )
-  love.graphics.clear()
-  love.graphics.setCanvas()
-  util.drawto(self.normalMap, sl, st, ssc, false, function()
-    for i = 1, #self.visibleBodies do
-      self.visibleBodies[i]:drawNormal()
+  if self.disableNormalMap then
+    -- For scenes whose casters carry no normal map (e.g. flat-tile worlds), every
+    -- body's drawNormal is a no-op, so the normalMap stays transparent and the
+    -- shader's normal branch (normalColor.a > 0) is never taken. Skip the per-frame
+    -- normalMap clear + visibleBodies pass entirely and bind a 1x1 transparent map so
+    -- Texel(normalMap,..).a <= 0 everywhere -> the cheap attenuation branch. Opt-in:
+    -- ONLY correct when no body has a normal map (it forces flat shading otherwise).
+    if not self._blankNormalMap then
+      self._blankNormalMap = love.graphics.newCanvas(1, 1)
+      love.graphics.setCanvas(self._blankNormalMap)
+      love.graphics.clear()
+      love.graphics.setCanvas()
     end
-  end)
-
-  self.shadowShader:send('normalMap', self.normalMap)
+    self.shadowShader:send('normalMap', self._blankNormalMap)
+  else
+    love.graphics.setCanvas( self.normalMap )
+    love.graphics.clear()
+    love.graphics.setCanvas()
+    util.drawto(self.normalMap, sl, st, ssc, false, function()
+      for i = 1, #self.visibleBodies do
+        self.visibleBodies[i]:drawNormal()
+      end
+    end)
+    self.shadowShader:send('normalMap', self.normalMap)
+  end
   self.shadowShader:send("invert_normal", self.normalInvert == true)
 
   -- Lights tagged static (light:setStatic(true)) are world-fixed: under camera
